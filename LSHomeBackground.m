@@ -35,27 +35,50 @@ static UIWindow *LSKeyWindow(void) {
     return UIApplication.sharedApplication.windows.firstObject;
 }
 
-/// 清掉全屏尺寸、纯色不透明的容器背景（SwiftUI hosting view 及其内容层
-/// 有不透明背景色全屏覆盖，不清会盖住 window 层的背景图）。
-/// 只清全屏覆盖的纯色背景，限递归深度，不动控件/卡片等非全屏视图。
-static void LSClearFullscreenBackgrounds(UIView *view, CGSize windowSize, NSInteger depth) {
-    if (!view || depth > 6) return;
-    if (view.tag != kLSBGImageTag && view.tag != kLSBGDimTag &&
-        view.bounds.size.width >= windowSize.width * 0.95 &&
-        view.bounds.size.height >= windowSize.height * 0.95) {
+/// 背景色 alpha（无背景色记 -1），供诊断日志。
+static CGFloat LSBackgroundAlpha(UIView *view) {
+    return view.backgroundColor ? CGColorGetAlpha(view.backgroundColor.CGColor) : -1;
+}
+
+/// 诊断：打印 rootView 及直接子视图的类名/尺寸/背景 alpha，
+/// 用于判断哪一层全屏不透明背景盖住了背景图。
+static void LSLogViewHierarchy(UIView *rootView) {
+    NSLog(@"[LSHomeBackground] root=%@ size=%@ bgAlpha=%.2f subviews=%lu",
+          NSStringFromClass(rootView.class),
+          NSStringFromCGSize(rootView.bounds.size),
+          LSBackgroundAlpha(rootView),
+          (unsigned long)rootView.subviews.count);
+    for (UIView *subview in rootView.subviews) {
+        NSLog(@"[LSHomeBackground]   sub=%@ size=%@ bgAlpha=%.2f tag=%ld hidden=%d",
+              NSStringFromClass(subview.class),
+              NSStringFromCGSize(subview.bounds.size),
+              LSBackgroundAlpha(subview),
+              (long)subview.tag, subview.hidden);
+    }
+}
+
+/// 只清 rootView 自身及其直接子视图（深度 1）中全屏尺寸、纯色不透明的
+/// 背景，让 rootView 最底层的背景图透出。不递归深层：v2 深度 6 清背景
+/// 后真机只剩图片、UI 全被挡，疑似清掉了 SwiftUI 内容渲染层。
+static void LSClearShallowBackgrounds(UIView *rootView) {
+    NSMutableArray<UIView *> *candidates = [NSMutableArray arrayWithObject:rootView];
+    [candidates addObjectsFromArray:rootView.subviews];
+    for (UIView *view in candidates) {
+        if (view.tag == kLSBGImageTag || view.tag == kLSBGDimTag) continue;
+        if (view.bounds.size.width < rootView.bounds.size.width * 0.95 ||
+            view.bounds.size.height < rootView.bounds.size.height * 0.95) continue;
         CGFloat alpha = 0;
         if ([view.backgroundColor getRed:NULL green:NULL blue:NULL alpha:&alpha] && alpha > 0.99) {
             view.backgroundColor = UIColor.clearColor;
             view.opaque = NO;
+            NSLog(@"[LSHomeBackground] 已清全屏纯色背景: %@", NSStringFromClass(view.class));
         }
-    }
-    for (UIView *subview in view.subviews) {
-        LSClearFullscreenBackgrounds(subview, windowSize, depth + 1);
     }
 }
 
-/// 背景图插到 window 层、rootView 之下，并清全屏不透明容器背景让图透出；
-/// 无图则移除背景图层（已清的背景色不恢复，重启恢复）。幂等，可反复调用。
+/// 背景图插回 rootView 最底层（不进 window 层、不 bringSubviewToFront），
+/// 只清深度 1 的全屏不透明容器背景；无图则移除背景图层（已清的背景色
+/// 不恢复，重启恢复）。幂等，可反复调用。
 static void LSApplyBackground(void) {
     if (!LSIsHostProcess()) return;
     UIWindow *window = LSKeyWindow();
@@ -64,10 +87,17 @@ static void LSApplyBackground(void) {
     NSLog(@"[LSHomeBackground] apply: path=%@ window=%@ root=%@",
           path, window ? @"found" : @"nil", rootView ? @"found" : @"nil");
     if (!window || !rootView) return;
+    LSLogViewHierarchy(rootView);
 
     UIImage *image = path ? [UIImage imageWithContentsOfFile:path] : nil;
-    UIImageView *imageView = [window viewWithTag:kLSBGImageTag];
-    UIView *dimView = [window viewWithTag:kLSBGDimTag];
+    UIImageView *imageView = [rootView viewWithTag:kLSBGImageTag];
+    UIView *dimView = [rootView viewWithTag:kLSBGDimTag];
+    // 清掉 v2 可能留在 window 层的旧背景/遮罩，避免盖住 UI
+    for (UIView *subview in window.subviews) {
+        if (subview.tag == kLSBGImageTag || subview.tag == kLSBGDimTag) {
+            [subview removeFromSuperview];
+        }
+    }
 
     if (!image) {
         [imageView removeFromSuperview];
@@ -77,7 +107,7 @@ static void LSApplyBackground(void) {
     }
 
     if (!imageView) {
-        imageView = [[UIImageView alloc] initWithFrame:window.bounds];
+        imageView = [[UIImageView alloc] initWithFrame:rootView.bounds];
         imageView.tag = kLSBGImageTag;
         imageView.contentMode = UIViewContentModeScaleAspectFill;
         imageView.clipsToBounds = YES;
@@ -85,29 +115,28 @@ static void LSApplyBackground(void) {
         imageView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     }
     imageView.image = image;
-    imageView.frame = window.bounds;
-    [window insertSubview:imageView belowSubview:rootView];
+    imageView.frame = rootView.bounds;
+    [rootView insertSubview:imageView atIndex:0];
 
     // 可选深色遮罩：Documents/background.dim 文件存在时加 0.3 黑遮罩
     BOOL dim = [NSFileManager.defaultManager fileExistsAtPath:
                 [LSDocumentsDir() stringByAppendingPathComponent:@"background.dim"]];
     if (dim) {
         if (!dimView) {
-            dimView = [[UIView alloc] initWithFrame:window.bounds];
+            dimView = [[UIView alloc] initWithFrame:rootView.bounds];
             dimView.tag = kLSBGDimTag;
             dimView.backgroundColor = [UIColor.blackColor colorWithAlphaComponent:0.3];
             dimView.userInteractionEnabled = NO;
             dimView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
         }
-        dimView.frame = window.bounds;
-        [window insertSubview:dimView aboveSubview:imageView];
+        dimView.frame = rootView.bounds;
+        [rootView insertSubview:dimView aboveSubview:imageView];
     } else if (dimView) {
         [dimView removeFromSuperview];
     }
 
-    LSClearFullscreenBackgrounds(rootView, window.bounds.size, 0);
-    [window bringSubviewToFront:rootView];
-    NSLog(@"[LSHomeBackground] apply 完成: 背景已置于 rootView 之下");
+    LSClearShallowBackgrounds(rootView);
+    NSLog(@"[LSHomeBackground] apply 完成: 背景已置于 rootView 最底层");
 }
 
 #pragma mark - 三指长按换图
