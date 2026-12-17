@@ -146,6 +146,30 @@ static void LSApplyInterfaceStyle(UIWindow *window, UIImage *image) {
               luminance, (long)style);
 }
 
+/// window 背景设为背景图 pattern（aspectFill 缩放到窗口尺寸渲染）：
+/// 弹窗/重绘/冷启动间隙露的是图不是纯白。无图恢复 nil。
+static void LSSetWindowPatternBackground(UIWindow *window, UIImage *image) {
+    if (!window) return;
+    if (!image) {
+        window.backgroundColor = nil;
+        LSFileLog(@"window pattern 背景: 无图，恢复 nil");
+        return;
+    }
+    CGSize size = window.bounds.size;
+    if (size.width < 1 || size.height < 1) size = UIScreen.mainScreen.bounds.size;
+    UIGraphicsBeginImageContextWithOptions(size, YES, UIScreen.mainScreen.scale);
+    CGFloat scale = MAX(size.width / image.size.width, size.height / image.size.height);
+    CGSize drawSize = CGSizeMake(image.size.width * scale, image.size.height * scale);
+    [image drawInRect:CGRectMake((size.width - drawSize.width) / 2,
+                                 (size.height - drawSize.height) / 2,
+                                 drawSize.width, drawSize.height)];
+    UIImage *rendered = UIGraphicsGetImageFromCurrentImageContext();
+    UIGraphicsEndImageContext();
+    window.backgroundColor = rendered ? [UIColor colorWithPatternImage:rendered] : nil;
+    LSFileLog(@"window pattern 背景: 已设 %@ rendered=%@",
+              NSStringFromCGSize(size), rendered ? @"ok" : @"nil");
+}
+
 static void LSApplyBackground(void);
 
 /// 补清背景：弹窗/picker/回前台触发 SwiftUI 重绘会恢复背景色盖图，
@@ -162,6 +186,11 @@ static void LSReclearBackgrounds(void) {
         return;
     }
     [rootView insertSubview:imageView atIndex:0];
+    if (!LSKeyWindow().backgroundColor) {
+        NSString *path = LSBackgroundImagePath();
+        LSSetWindowPatternBackground(LSKeyWindow(),
+            path ? [UIImage imageWithContentsOfFile:path] : nil);
+    }
     LSClearBackgrounds(rootView, rootView);
 }
 
@@ -201,6 +230,7 @@ static void LSApplyBackground(void) {
     }
 
     if (!image) {
+        LSSetWindowPatternBackground(window, nil);
         LSApplyInterfaceStyle(window, nil);
         [imageView removeFromSuperview];
         [dimView removeFromSuperview];
@@ -237,6 +267,7 @@ static void LSApplyBackground(void) {
         [dimView removeFromSuperview];
     }
 
+    LSSetWindowPatternBackground(window, image);
     LSApplyInterfaceStyle(window, image);
     LSClearBackgrounds(rootView, rootView);
     // 样式切换可能触发 SwiftUI 重绘恢复背景色，延迟补清一次
@@ -300,6 +331,8 @@ static void LSApplyBackground(void) {
     if (gesture.state != UIGestureRecognizerStateBegan) return;
     UIViewController *root = LSKeyWindow().rootViewController;
     if (!root || root.presentedViewController) return;
+    // 呈现前先补清，防弹窗重绘间隙闪纯白（window pattern 兜底）
+    LSReclearBackgrounds();
     UIAlertController *alert = [UIAlertController
         alertControllerWithTitle:@"是否更换背景图？"
                          message:nil
@@ -317,8 +350,11 @@ static void LSApplyBackground(void) {
         config.filter = [PHPickerFilter imagesFilter];
         PHPickerViewController *picker = [[PHPickerViewController alloc] initWithConfiguration:config];
         picker.delegate = [LSBackgroundPickerDelegate shared];
+        picker.overrideUserInterfaceStyle = root.overrideUserInterfaceStyle;
+        LSReclearBackgrounds();
         [root presentViewController:picker animated:YES completion:nil];
     }]];
+    alert.overrideUserInterfaceStyle = root.overrideUserInterfaceStyle;
     [root presentViewController:alert animated:YES completion:^{
         // 弹窗触发的重绘可能已恢复背景色，补清让背景保持
         LSReclearBackgroundsDelayed();
@@ -351,6 +387,26 @@ static void LSApplyBackgroundOnce(void) {
     dispatch_once(&once, ^{ LSApplyBackground(); });
 }
 
+/// 冷启动防闪：窗口显示前同步设 pattern 背景，显示后立即 apply，
+/// 不等变 key 通知/延迟；0.3s/0.8s 补清保留。
+static void (*orig_makeKeyAndVisible)(id, SEL);
+static void hooked_makeKeyAndVisible(id self, SEL _cmd) {
+    if (LSIsHostProcess()) {
+        NSString *path = LSBackgroundImagePath();
+        UIImage *image = path ? [UIImage imageWithContentsOfFile:path] : nil;
+        LSSetWindowPatternBackground((UIWindow *)self, image);
+        LSFileLog(@"makeKeyAndVisible: 显示前已设 pattern（image=%@）",
+                  image ? @"有" : @"无");
+    }
+    orig_makeKeyAndVisible(self, _cmd);
+    if (LSIsHostProcess()) {
+        LSApplyBackgroundOnce();
+        LSInstallGesture();
+        LSReclearBackgroundsAfter(0.3);
+        LSReclearBackgroundsAfter(0.8);
+    }
+}
+
 static void (*orig_viewDidAppear)(id, SEL, BOOL);
 static void hooked_viewDidAppear(id self, SEL _cmd, BOOL animated) {
     orig_viewDidAppear(self, _cmd, animated);
@@ -367,6 +423,9 @@ static void LSHomeBackgroundInit(void) {
     Method method = class_getInstanceMethod(UIViewController.class, @selector(viewDidAppear:));
     orig_viewDidAppear = (void *)method_getImplementation(method);
     method_setImplementation(method, (IMP)hooked_viewDidAppear);
+    Method mkMethod = class_getInstanceMethod(UIWindow.class, @selector(makeKeyAndVisible));
+    orig_makeKeyAndVisible = (void *)method_getImplementation(mkMethod);
+    method_setImplementation(mkMethod, (IMP)hooked_makeKeyAndVisible);
 
     [[NSNotificationCenter defaultCenter]
         addObserverForName:UIWindowDidBecomeKeyNotification object:nil
