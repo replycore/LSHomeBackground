@@ -113,6 +113,56 @@ static void LSClearBackgrounds(UIView *view, UIView *rootView) {
     }
 }
 
+/// 背景图平均亮度：缩到 16x16 采样，相对亮度均值 0~1；失败返回 -1。
+static CGFloat LSImageAverageLuminance(UIImage *image) {
+    CGImageRef cg = image.CGImage;
+    if (!cg) return -1;
+    const size_t w = 16, h = 16;
+    uint8_t pixels[w * h * 4];
+    CGContextRef ctx = CGBitmapContextCreate(pixels, w, h, 8, w * 4,
+        CGColorSpaceCreateDeviceRGB(),
+        kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+    if (!ctx) return -1;
+    CGContextDrawImage(ctx, CGRectMake(0, 0, w, h), cg);
+    CGContextRelease(ctx);
+    double sum = 0;
+    for (size_t i = 0; i < w * h; i++) {
+        sum += 0.2126 * pixels[i*4] + 0.7152 * pixels[i*4+1] + 0.0722 * pixels[i*4+2];
+    }
+    return (CGFloat)(sum / (w * h) / 255.0);
+}
+
+/// 按背景亮度设界面样式让应用名自动反色：浅图 Light（深色字），
+/// 深图 Dark（浅色字），无图恢复 Unspecified。
+static void LSApplyInterfaceStyle(UIWindow *window, UIImage *image) {
+    UIUserInterfaceStyle style = UIUserInterfaceStyleUnspecified;
+    CGFloat luminance = image ? LSImageAverageLuminance(image) : -1;
+    if (image && luminance >= 0) {
+        style = luminance > 0.55 ? UIUserInterfaceStyleLight : UIUserInterfaceStyleDark;
+    }
+    window.overrideUserInterfaceStyle = style;
+    window.rootViewController.overrideUserInterfaceStyle = style;
+    LSFileLog(@"界面样式: 平均亮度=%.3f style=%ld（0=Unspecified 1=Light 2=Dark）",
+              luminance, (long)style);
+}
+
+/// 补清背景：弹窗/picker 触发 SwiftUI 重绘会恢复背景色盖图，
+/// 已有背景图时幂等补清一次（不重复插图，只清背景+图置底）。
+static void LSReclearBackgrounds(void) {
+    if (!LSIsHostProcess() || !LSBackgroundImagePath()) return;
+    UIView *rootView = LSKeyWindow().rootViewController.view;
+    if (!rootView) return;
+    UIImageView *imageView = [rootView viewWithTag:kLSBGImageTag];
+    if (imageView) [rootView insertSubview:imageView atIndex:0];
+    LSClearBackgrounds(rootView, rootView);
+}
+
+/// 延迟补清，等弹窗关闭/SwiftUI 重绘完成后再清。
+static void LSReclearBackgroundsDelayed(void) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{ LSReclearBackgrounds(); });
+}
+
 /// 背景图插 rootView 最底层，再精准清全屏不透明的叶子/HostingView 容器/
 /// rootView 背景（见 LSClearBackgrounds），让图透出又不清掉 UI 内容。
 /// 启动后只 apply 一次（见 LSApplyBackgroundOnce），选图后允许再 apply。
@@ -140,6 +190,7 @@ static void LSApplyBackground(void) {
     }
 
     if (!image) {
+        LSApplyInterfaceStyle(window, nil);
         [imageView removeFromSuperview];
         [dimView removeFromSuperview];
         if (!path) LSFileLog(@"未找到 Documents/background.jpg，不显示背景");
@@ -175,7 +226,10 @@ static void LSApplyBackground(void) {
         [dimView removeFromSuperview];
     }
 
+    LSApplyInterfaceStyle(window, image);
     LSClearBackgrounds(rootView, rootView);
+    // 样式切换可能触发 SwiftUI 重绘恢复背景色，延迟补清一次
+    LSReclearBackgroundsDelayed();
     LSFileLog(@"apply 完成: 图片插 rootView(%@) 最底层 index=0，清全屏不透明的叶子/HostingView 容器/rootView 背景",
               NSStringFromClass(rootView.class));
     LSLogViewTree(rootView, 0);
@@ -194,7 +248,9 @@ static void LSApplyBackground(void) {
     return instance;
 }
 - (void)picker:(PHPickerViewController *)picker didFinishPicking:(NSArray<PHPickerResult *> *)results {
-    [picker dismissViewControllerAnimated:YES completion:nil];
+    [picker dismissViewControllerAnimated:YES completion:^{
+        LSReclearBackgroundsDelayed();
+    }];
     PHPickerResult *result = results.firstObject;
     if (!result) return;
     [result.itemProvider loadObjectOfClass:UIImage.class completionHandler:^(id<NSItemProviderReading> object, NSError *error) {
@@ -239,7 +295,9 @@ static void LSApplyBackground(void) {
                   preferredStyle:UIAlertControllerStyleAlert];
     [alert addAction:[UIAlertAction actionWithTitle:@"取消"
                                               style:UIAlertActionStyleCancel
-                                            handler:nil]];
+                                            handler:^(UIAlertAction *action) {
+        LSReclearBackgroundsDelayed();
+    }]];
     [alert addAction:[UIAlertAction actionWithTitle:@"更换"
                                               style:UIAlertActionStyleDefault
                                             handler:^(UIAlertAction *action) {
@@ -250,7 +308,10 @@ static void LSApplyBackground(void) {
         picker.delegate = [LSBackgroundPickerDelegate shared];
         [root presentViewController:picker animated:YES completion:nil];
     }]];
-    [root presentViewController:alert animated:YES completion:nil];
+    [root presentViewController:alert animated:YES completion:^{
+        // 弹窗触发的重绘可能已恢复背景色，补清让背景保持
+        LSReclearBackgroundsDelayed();
+    }];
 }
 @end
 
@@ -284,6 +345,8 @@ static void hooked_viewDidAppear(id self, SEL _cmd, BOOL animated) {
     orig_viewDidAppear(self, _cmd, animated);
     if (LSIsHostProcess() && self == LSKeyWindow().rootViewController) {
         LSInstallGesture();
+        // 返回首页/弹窗关闭后 SwiftUI 重绘可能恢复背景色，补清一次
+        LSReclearBackgroundsDelayed();
     }
 }
 
