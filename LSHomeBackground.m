@@ -80,30 +80,41 @@ static void LSLogViewTree(UIView *view, NSInteger depth) {
     for (UIView *subview in view.subviews) LSLogViewTree(subview, depth + 1);
 }
 
-/// 精准清背景：递归 rootView 子树，只清「全屏尺寸（≥根视图 95%）+ 纯色
-/// 不透明（alpha>0.99）+ 无子视图（叶子）」的视图背景。SwiftUI 的 Color
-/// 背景是叶子视图；内容容器有子视图，不清，防 v2/v3 清掉 UI 内容层。
-/// 背景图/遮罩自身（tag 标记）跳过。清了哪层记文件日志。
-static void LSClearLeafBackgrounds(UIView *view, CGSize rootSize) {
+/// 精准清背景：递归 rootView 子树，清「全屏尺寸（≥根视图 95%）+ 纯色
+/// 不透明（alpha>0.99）」且属以下三类之一的视图背景：
+/// 1. 叶子视图（无子视图，SwiftUI 的 Color 背景，如 _UIGraphicsView）；
+/// 2. 类名含 HostingView 的容器（v5 日志定案：NavigationStackHostingController
+///    的 HostingView 全屏不透明、subviews=20，叶子规则清不到，仍盖图）；
+/// 3. rootView 自身（_UIHostingView）。
+/// 其他容器不清，防 v2/v3 清掉 UI 内容层。背景图/遮罩自身（tag）跳过。
+/// 清了哪层记文件日志；容器清后继续递归子视图。
+static void LSClearBackgrounds(UIView *view, UIView *rootView) {
     if (!view || view.tag == kLSBGImageTag || view.tag == kLSBGDimTag) return;
-    if (view.subviews.count == 0 &&
+    CGSize rootSize = rootView.bounds.size;
+    BOOL fullscreenOpaque =
         view.bounds.size.width >= rootSize.width * 0.95 &&
         view.bounds.size.height >= rootSize.height * 0.95 &&
-        LSBackgroundAlpha(view) > 0.99) {
-        LSFileLog(@"清叶子背景: %@ frame=%@ bgAlpha=%.2f",
-                  NSStringFromClass(view.class),
-                  NSStringFromCGRect(view.frame), LSBackgroundAlpha(view));
+        LSBackgroundAlpha(view) > 0.99;
+    NSString *className = NSStringFromClass(view.class);
+    NSString *category = nil;
+    if (view == rootView) category = @"rootView";
+    else if ([className containsString:@"HostingView"]) category = @"HostingView 容器";
+    else if (view.subviews.count == 0) category = @"叶子";
+    if (fullscreenOpaque && category) {
+        LSFileLog(@"清背景(%@): %@ frame=%@ bgAlpha=%.2f subviews=%lu",
+                  category, className,
+                  NSStringFromCGRect(view.frame), LSBackgroundAlpha(view),
+                  (unsigned long)view.subviews.count);
         view.backgroundColor = UIColor.clearColor;
         view.opaque = NO;
-        return;
     }
     for (UIView *subview in view.subviews) {
-        LSClearLeafBackgrounds(subview, rootSize);
+        LSClearBackgrounds(subview, rootView);
     }
 }
 
-/// 背景图插 rootView 最底层，rootView 自身背景置 clear，再精准清全屏不透明
-/// 叶子背景（见 LSClearLeafBackgrounds），让图透出又不清掉 UI 内容。
+/// 背景图插 rootView 最底层，再精准清全屏不透明的叶子/HostingView 容器/
+/// rootView 背景（见 LSClearBackgrounds），让图透出又不清掉 UI 内容。
 /// 启动后只 apply 一次（见 LSApplyBackgroundOnce），选图后允许再 apply。
 static void LSApplyBackground(void) {
     if (!LSIsHostProcess()) return;
@@ -164,9 +175,8 @@ static void LSApplyBackground(void) {
         [dimView removeFromSuperview];
     }
 
-    rootView.backgroundColor = UIColor.clearColor;
-    LSClearLeafBackgrounds(rootView, rootView.bounds.size);
-    LSFileLog(@"apply 完成: 图片插 rootView(%@) 最底层 index=0，清 rootView.backgroundColor + 全屏不透明叶子背景",
+    LSClearBackgrounds(rootView, rootView);
+    LSFileLog(@"apply 完成: 图片插 rootView(%@) 最底层 index=0，清全屏不透明的叶子/HostingView 容器/rootView 背景",
               NSStringFromClass(rootView.class));
     LSLogViewTree(rootView, 0);
 }
