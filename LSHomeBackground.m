@@ -146,21 +146,32 @@ static void LSApplyInterfaceStyle(UIWindow *window, UIImage *image) {
               luminance, (long)style);
 }
 
-/// 补清背景：弹窗/picker 触发 SwiftUI 重绘会恢复背景色盖图，
-/// 已有背景图时幂等补清一次（不重复插图，只清背景+图置底）。
+static void LSApplyBackground(void);
+
+/// 补清背景：弹窗/picker/回前台触发 SwiftUI 重绘会恢复背景色盖图，
+/// 已有背景图时幂等补清一次（不重复插图，只清背景+图置底）；
+/// 图层若已被移除则重新 apply 插回。
 static void LSReclearBackgrounds(void) {
     if (!LSIsHostProcess() || !LSBackgroundImagePath()) return;
     UIView *rootView = LSKeyWindow().rootViewController.view;
     if (!rootView) return;
     UIImageView *imageView = [rootView viewWithTag:kLSBGImageTag];
-    if (imageView) [rootView insertSubview:imageView atIndex:0];
+    if (!imageView) {
+        LSFileLog(@"补清: 背景图层不在，重新 apply");
+        LSApplyBackground();
+        return;
+    }
+    [rootView insertSubview:imageView atIndex:0];
     LSClearBackgrounds(rootView, rootView);
 }
 
 /// 延迟补清，等弹窗关闭/SwiftUI 重绘完成后再清。
-static void LSReclearBackgroundsDelayed(void) {
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)),
+static void LSReclearBackgroundsAfter(NSTimeInterval delay) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{ LSReclearBackgrounds(); });
+}
+static void LSReclearBackgroundsDelayed(void) {
+    LSReclearBackgroundsAfter(0.35);
 }
 
 /// 背景图插 rootView 最底层，再精准清全屏不透明的叶子/HostingView 容器/
@@ -361,13 +372,29 @@ static void LSHomeBackgroundInit(void) {
         addObserverForName:UIWindowDidBecomeKeyNotification object:nil
                      queue:NSOperationQueue.mainQueue
                 usingBlock:^(NSNotification *note) {
+                    // 冷启动防闪：窗口一变 key 立即 apply，不等 0.8s；
+                    // SwiftUI 挂载后可能恢复背景色，0.3s/0.8s 各补清一次
+                    LSApplyBackgroundOnce();
                     LSInstallGesture();
+                    LSReclearBackgroundsAfter(0.3);
+                    LSReclearBackgroundsAfter(0.8);
                 }];
-    // 等 SwiftUI 首页挂载稳定后只 apply 一次
+    // 划后台再回来 SwiftUI 重绘恢复背景色盖图，回前台补清
+    for (NSString *name in @[UIApplicationWillEnterForegroundNotification,
+                             UIApplicationDidBecomeActiveNotification]) {
+        [[NSNotificationCenter defaultCenter]
+            addObserverForName:name object:nil
+                         queue:NSOperationQueue.mainQueue
+                    usingBlock:^(NSNotification *note) {
+                        LSReclearBackgroundsAfter(0.2);
+                    }];
+    }
+    // 兜底：窗口变 key 通知若已错过，0.8s 后 apply 一次并补清
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
                        LSApplyBackgroundOnce();
                        LSInstallGesture();
+                       LSReclearBackgroundsAfter(0.2);
                    });
-    LSFileLog(@"已加载（宿主进程），0.8s 后 apply 一次");
+    LSFileLog(@"已加载（宿主进程），窗口变 key 立即 apply，0.3s/0.8s 补清");
 }
