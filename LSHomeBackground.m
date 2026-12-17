@@ -132,42 +132,54 @@ static CGFloat LSImageAverageLuminance(UIImage *image) {
     return (CGFloat)(sum / (w * h) / 255.0);
 }
 
-/// 按背景亮度设界面样式让应用名自动反色：浅图 Light（深色字），
-/// 深图 Dark（浅色字），无图恢复 Unspecified。
-static void LSApplyInterfaceStyle(UIWindow *window, UIImage *image) {
-    UIUserInterfaceStyle style = UIUserInterfaceStyleUnspecified;
-    CGFloat luminance = image ? LSImageAverageLuminance(image) : -1;
-    if (image && luminance >= 0) {
-        style = luminance > 0.55 ? UIUserInterfaceStyleLight : UIUserInterfaceStyleDark;
-    }
-    window.overrideUserInterfaceStyle = style;
-    window.rootViewController.overrideUserInterfaceStyle = style;
-    LSFileLog(@"界面样式: 平均亮度=%.3f style=%ld（0=Unspecified 1=Light 2=Dark）",
-              luminance, (long)style);
+/// v10 根治白闪：不再切换 overrideUserInterfaceStyle。v7 按亮度切浅色
+/// 触发 SwiftUI colorScheme 重绘、首页背景变白，补清延迟形成白闪；
+/// v9 的 window pattern 只是掩盖，一并删除。只把旧版可能设过的值
+/// 恢复 Unspecified 一次，之后永不触碰界面样式。
+static void LSResetInterfaceStyleOnce(UIWindow *window) {
+    static BOOL done = NO;
+    if (done || !window || !window.rootViewController) return;
+    window.overrideUserInterfaceStyle = UIUserInterfaceStyleUnspecified;
+    window.rootViewController.overrideUserInterfaceStyle = UIUserInterfaceStyleUnspecified;
+    done = YES;
+    LSFileLog(@"界面样式: 已恢复 Unspecified（仅一次，之后不切换）");
 }
 
-/// window 背景设为背景图 pattern（aspectFill 缩放到窗口尺寸渲染）：
-/// 弹窗/重绘/冷启动间隙露的是图不是纯白。无图恢复 nil。
-static void LSSetWindowPatternBackground(UIWindow *window, UIImage *image) {
-    if (!window) return;
-    if (!image) {
-        window.backgroundColor = nil;
-        LSFileLog(@"window pattern 背景: 无图，恢复 nil");
+/// 遮罩 alpha：浅图自动加黑色遮罩让白色应用名可读，不切界面样式。
+/// 平均亮度 >0.55 时按亮度映射 0.55→0.25、1.0→0.5；深图不加。
+/// Documents/background.dim 存在时强制至少 0.3。
+static CGFloat LSDimAlphaForImage(UIImage *image, BOOL forced, CGFloat *outLuminance) {
+    CGFloat luminance = image ? LSImageAverageLuminance(image) : -1;
+    if (outLuminance) *outLuminance = luminance;
+    CGFloat alpha = 0;
+    if (luminance > 0.55) {
+        alpha = 0.25 + (MIN(luminance, 1.0) - 0.55) / 0.45 * 0.25;
+    }
+    if (forced) alpha = MAX(alpha, 0.3);
+    return alpha;
+}
+
+/// 按亮度增删/更新图片之上的黑色遮罩，并记录亮度与 alpha。
+static void LSUpdateDimView(UIView *rootView, UIImageView *imageView, UIImage *image) {
+    BOOL forced = [NSFileManager.defaultManager fileExistsAtPath:
+                   [LSDocumentsDir() stringByAppendingPathComponent:@"background.dim"]];
+    CGFloat luminance = -1;
+    CGFloat alpha = LSDimAlphaForImage(image, forced, &luminance);
+    UIView *dimView = [rootView viewWithTag:kLSBGDimTag];
+    LSFileLog(@"遮罩: 平均亮度=%.3f alpha=%.3f forced=%d", luminance, alpha, forced);
+    if (alpha <= 0) {
+        [dimView removeFromSuperview];
         return;
     }
-    CGSize size = window.bounds.size;
-    if (size.width < 1 || size.height < 1) size = UIScreen.mainScreen.bounds.size;
-    UIGraphicsBeginImageContextWithOptions(size, YES, UIScreen.mainScreen.scale);
-    CGFloat scale = MAX(size.width / image.size.width, size.height / image.size.height);
-    CGSize drawSize = CGSizeMake(image.size.width * scale, image.size.height * scale);
-    [image drawInRect:CGRectMake((size.width - drawSize.width) / 2,
-                                 (size.height - drawSize.height) / 2,
-                                 drawSize.width, drawSize.height)];
-    UIImage *rendered = UIGraphicsGetImageFromCurrentImageContext();
-    UIGraphicsEndImageContext();
-    window.backgroundColor = rendered ? [UIColor colorWithPatternImage:rendered] : nil;
-    LSFileLog(@"window pattern 背景: 已设 %@ rendered=%@",
-              NSStringFromCGSize(size), rendered ? @"ok" : @"nil");
+    if (!dimView) {
+        dimView = [[UIView alloc] initWithFrame:rootView.bounds];
+        dimView.tag = kLSBGDimTag;
+        dimView.userInteractionEnabled = NO;
+        dimView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    }
+    dimView.backgroundColor = [UIColor.blackColor colorWithAlphaComponent:alpha];
+    dimView.frame = rootView.bounds;
+    [rootView insertSubview:dimView aboveSubview:imageView];
 }
 
 static void LSApplyBackground(void);
@@ -186,11 +198,8 @@ static void LSReclearBackgrounds(void) {
         return;
     }
     [rootView insertSubview:imageView atIndex:0];
-    if (!LSKeyWindow().backgroundColor) {
-        NSString *path = LSBackgroundImagePath();
-        LSSetWindowPatternBackground(LSKeyWindow(),
-            path ? [UIImage imageWithContentsOfFile:path] : nil);
-    }
+    UIView *dimView = [rootView viewWithTag:kLSBGDimTag];
+    if (dimView) [rootView insertSubview:dimView aboveSubview:imageView];
     LSClearBackgrounds(rootView, rootView);
 }
 
@@ -229,11 +238,11 @@ static void LSApplyBackground(void) {
         }
     }
 
+    LSResetInterfaceStyleOnce(window);
     if (!image) {
-        LSSetWindowPatternBackground(window, nil);
-        LSApplyInterfaceStyle(window, nil);
         [imageView removeFromSuperview];
         [dimView removeFromSuperview];
+        LSFileLog(@"遮罩: 无图 alpha=0.000");
         if (!path) LSFileLog(@"未找到 Documents/background.jpg，不显示背景");
         return;
     }
@@ -250,27 +259,10 @@ static void LSApplyBackground(void) {
     imageView.frame = rootView.bounds;
     [rootView insertSubview:imageView atIndex:0];
 
-    // 可选深色遮罩：Documents/background.dim 文件存在时加 0.3 黑遮罩
-    BOOL dim = [NSFileManager.defaultManager fileExistsAtPath:
-                [LSDocumentsDir() stringByAppendingPathComponent:@"background.dim"]];
-    if (dim) {
-        if (!dimView) {
-            dimView = [[UIView alloc] initWithFrame:rootView.bounds];
-            dimView.tag = kLSBGDimTag;
-            dimView.backgroundColor = [UIColor.blackColor colorWithAlphaComponent:0.3];
-            dimView.userInteractionEnabled = NO;
-            dimView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-        }
-        dimView.frame = rootView.bounds;
-        [rootView insertSubview:dimView aboveSubview:imageView];
-    } else if (dimView) {
-        [dimView removeFromSuperview];
-    }
-
-    LSSetWindowPatternBackground(window, image);
-    LSApplyInterfaceStyle(window, image);
+    // 浅图自动黑色遮罩（亮度映射），background.dim 可强制；不切界面样式
+    LSUpdateDimView(rootView, imageView, image);
     LSClearBackgrounds(rootView, rootView);
-    // 样式切换可能触发 SwiftUI 重绘恢复背景色，延迟补清一次
+    // SwiftUI 挂载/重绘可能恢复背景色，延迟补清一次
     LSReclearBackgroundsDelayed();
     LSFileLog(@"apply 完成: 图片插 rootView(%@) 最底层 index=0，清全屏不透明的叶子/HostingView 容器/rootView 背景",
               NSStringFromClass(rootView.class));
@@ -331,7 +323,7 @@ static void LSApplyBackground(void) {
     if (gesture.state != UIGestureRecognizerStateBegan) return;
     UIViewController *root = LSKeyWindow().rootViewController;
     if (!root || root.presentedViewController) return;
-    // 呈现前先补清，防弹窗重绘间隙闪纯白（window pattern 兜底）
+    // 呈现前先补清，背景保持自定义图
     LSReclearBackgrounds();
     UIAlertController *alert = [UIAlertController
         alertControllerWithTitle:@"是否更换背景图？"
@@ -350,11 +342,9 @@ static void LSApplyBackground(void) {
         config.filter = [PHPickerFilter imagesFilter];
         PHPickerViewController *picker = [[PHPickerViewController alloc] initWithConfiguration:config];
         picker.delegate = [LSBackgroundPickerDelegate shared];
-        picker.overrideUserInterfaceStyle = root.overrideUserInterfaceStyle;
         LSReclearBackgrounds();
         [root presentViewController:picker animated:YES completion:nil];
     }]];
-    alert.overrideUserInterfaceStyle = root.overrideUserInterfaceStyle;
     [root presentViewController:alert animated:YES completion:^{
         // 弹窗触发的重绘可能已恢复背景色，补清让背景保持
         LSReclearBackgroundsDelayed();
@@ -387,16 +377,13 @@ static void LSApplyBackgroundOnce(void) {
     dispatch_once(&once, ^{ LSApplyBackground(); });
 }
 
-/// 冷启动防闪：窗口显示前同步设 pattern 背景，显示后立即 apply，
-/// 不等变 key 通知/延迟；0.3s/0.8s 补清保留。
+/// 冷启动提前 apply：窗口一显示立即 apply，不等变 key 通知/延迟；
+/// 0.3s/0.8s 补清保留。不设 pattern、不切界面样式（v10 根治白闪）。
 static void (*orig_makeKeyAndVisible)(id, SEL);
 static void hooked_makeKeyAndVisible(id self, SEL _cmd) {
     if (LSIsHostProcess()) {
-        NSString *path = LSBackgroundImagePath();
-        UIImage *image = path ? [UIImage imageWithContentsOfFile:path] : nil;
-        LSSetWindowPatternBackground((UIWindow *)self, image);
-        LSFileLog(@"makeKeyAndVisible: 显示前已设 pattern（image=%@）",
-                  image ? @"有" : @"无");
+        LSResetInterfaceStyleOnce((UIWindow *)self);
+        LSFileLog(@"makeKeyAndVisible: 显示后立即 apply");
     }
     orig_makeKeyAndVisible(self, _cmd);
     if (LSIsHostProcess()) {
