@@ -51,6 +51,12 @@ static NSString *LSBackgroundImagePath(void) {
     return nil;
 }
 
+/// 背景图是否生效（文件存在）。constructor 初始化、apply 时刷新；
+/// setBackgroundColor: 拦截只读此标志，不在热路径查文件。
+static BOOL gLSBackgroundActive = NO;
+/// setBackgroundColor: 拦截计数，激活时汇总记一行日志后清零。
+static NSInteger gLSInterceptCount = 0;
+
 static UIWindow *LSKeyWindow(void) {
     for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
         if (![scene isKindOfClass:UIWindowScene.class]) continue;
@@ -252,6 +258,7 @@ static void LSApplyBackground(void) {
     }
 
     LSResetInterfaceStyleOnce(window);
+    gLSBackgroundActive = image != nil;
     if (!image) {
         [imageView removeFromSuperview];
         [dimView removeFromSuperview];
@@ -383,6 +390,37 @@ static void LSInstallGesture(void) {
 
 #pragma mark - Hook
 
+/// v12 根治闪烁：scene 激活（切多任务/下拉通知栏/回桌面再进）时
+/// SwiftUI 重绘把全屏不透明背景色恢复，事后补清永远慢一帧、闪一下。
+/// 改为在源头拦截 UIView setBackgroundColor:：背景图生效期间，目标
+/// 视图全屏（≥窗口 95%）且属 HostingView 容器或叶子 _UIGraphicsView、
+/// 新色不透明（alpha>0.99）时强制改 clear，不让它恢复；其余原样放行。
+/// 无图不拦截。快速判序：生效标志→新色 alpha→尺寸→tag→类名，
+/// 普通小视图在尺寸一步即放行，不查类名。直接调 orig IMP，无递归。
+static void (*orig_setBackgroundColor)(id, SEL, UIColor *);
+static void hooked_setBackgroundColor(id self, SEL _cmd, UIColor *color) {
+    if (gLSBackgroundActive && color &&
+        CGColorGetAlpha(color.CGColor) > 0.99) {
+        UIView *view = (UIView *)self;
+        CGSize refSize = view.window ? view.window.bounds.size
+                                     : UIScreen.mainScreen.bounds.size;
+        if (view.bounds.size.width >= refSize.width * 0.95 &&
+            view.bounds.size.height >= refSize.height * 0.95 &&
+            view.tag != kLSBGImageTag && view.tag != kLSBGDimTag) {
+            NSString *className = NSStringFromClass(view.class);
+            if ([className containsString:@"HostingView"] ||
+                ([className containsString:@"_UIGraphicsView"] &&
+                 view.subviews.count == 0)) {
+                gLSInterceptCount++;
+                orig_setBackgroundColor(self, _cmd, UIColor.clearColor);
+                view.opaque = NO;
+                return;
+            }
+        }
+    }
+    orig_setBackgroundColor(self, _cmd, color);
+}
+
 /// 启动后只 apply 一次，去掉 viewDidAppear/窗口通知反复 apply 的层级竞态；
 /// 选图保存后直接调 LSApplyBackground 再 apply 一次。
 static void LSApplyBackgroundOnce(void) {
@@ -422,6 +460,10 @@ static void hooked_viewDidAppear(id self, SEL _cmd, BOOL animated) {
 __attribute__((constructor))
 static void LSHomeBackgroundInit(void) {
     if (!LSIsHostProcess()) return;
+    gLSBackgroundActive = LSBackgroundImagePath() != nil;
+    Method bgMethod = class_getInstanceMethod(UIView.class, @selector(setBackgroundColor:));
+    orig_setBackgroundColor = (void *)method_getImplementation(bgMethod);
+    method_setImplementation(bgMethod, (IMP)hooked_setBackgroundColor);
     Method method = class_getInstanceMethod(UIViewController.class, @selector(viewDidAppear:));
     orig_viewDidAppear = (void *)method_getImplementation(method);
     method_setImplementation(method, (IMP)hooked_viewDidAppear);
@@ -449,6 +491,9 @@ static void LSHomeBackgroundInit(void) {
             addObserverForName:name object:nil
                          queue:NSOperationQueue.mainQueue
                     usingBlock:^(NSNotification *note) {
+                        LSFileLog(@"激活(%@): setBackgroundColor 拦截 %ld 次（自上次汇总）",
+                                  note.name, (long)gLSInterceptCount);
+                        gLSInterceptCount = 0;
                         LSReclearBackgrounds();
                         LSReclearBackgroundsAfter(0.2);
                     }];
