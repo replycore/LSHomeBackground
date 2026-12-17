@@ -66,10 +66,11 @@ static CGFloat LSBackgroundAlpha(UIView *view) {
     return view.backgroundColor ? CGColorGetAlpha(view.backgroundColor.CGColor) : -1;
 }
 
-/// 诊断：rootView 子树深度 ≤4 每层类名/frame/背景 alpha/hidden/tag 写文件日志，
-/// 用于定位哪一层全屏不透明背景盖住背景图（v4 不清背景，靠日志定案）。
+/// 诊断：rootView 子树深度 ≤12 每层类名/frame/背景 alpha/hidden/tag/子视图数
+/// 写文件日志。v4 日志证明深度 4 内全透明，不透明背景在 wrapper 之内更深层，
+/// 故 v5 加深到 12 定位。
 static void LSLogViewTree(UIView *view, NSInteger depth) {
-    if (!view || depth > 4) return;
+    if (!view || depth > 12) return;
     NSMutableString *indent = [NSMutableString string];
     for (NSInteger i = 0; i < depth; i++) [indent appendString:@"  "];
     LSFileLog(@"%@%@ frame=%@ bgAlpha=%.2f hidden=%d tag=%ld subviews=%lu",
@@ -79,9 +80,30 @@ static void LSLogViewTree(UIView *view, NSInteger depth) {
     for (UIView *subview in view.subviews) LSLogViewTree(subview, depth + 1);
 }
 
-/// 背景图插 rootView 最底层，只把 rootView.backgroundColor 置 clear 这一处，
-/// 不清任何子视图背景（v2/v3 清背景疑似清掉 SwiftUI 内容层，真机只剩图片）。
-/// 若被 SwiftUI 不透明层盖住，靠文件日志定位下一版精准处理。
+/// 精准清背景：递归 rootView 子树，只清「全屏尺寸（≥根视图 95%）+ 纯色
+/// 不透明（alpha>0.99）+ 无子视图（叶子）」的视图背景。SwiftUI 的 Color
+/// 背景是叶子视图；内容容器有子视图，不清，防 v2/v3 清掉 UI 内容层。
+/// 背景图/遮罩自身（tag 标记）跳过。清了哪层记文件日志。
+static void LSClearLeafBackgrounds(UIView *view, CGSize rootSize) {
+    if (!view || view.tag == kLSBGImageTag || view.tag == kLSBGDimTag) return;
+    if (view.subviews.count == 0 &&
+        view.bounds.size.width >= rootSize.width * 0.95 &&
+        view.bounds.size.height >= rootSize.height * 0.95 &&
+        LSBackgroundAlpha(view) > 0.99) {
+        LSFileLog(@"清叶子背景: %@ frame=%@ bgAlpha=%.2f",
+                  NSStringFromClass(view.class),
+                  NSStringFromCGRect(view.frame), LSBackgroundAlpha(view));
+        view.backgroundColor = UIColor.clearColor;
+        view.opaque = NO;
+        return;
+    }
+    for (UIView *subview in view.subviews) {
+        LSClearLeafBackgrounds(subview, rootSize);
+    }
+}
+
+/// 背景图插 rootView 最底层，rootView 自身背景置 clear，再精准清全屏不透明
+/// 叶子背景（见 LSClearLeafBackgrounds），让图透出又不清掉 UI 内容。
 /// 启动后只 apply 一次（见 LSApplyBackgroundOnce），选图后允许再 apply。
 static void LSApplyBackground(void) {
     if (!LSIsHostProcess()) return;
@@ -143,7 +165,8 @@ static void LSApplyBackground(void) {
     }
 
     rootView.backgroundColor = UIColor.clearColor;
-    LSFileLog(@"apply 完成: 图片插 rootView(%@) 最底层 index=0，仅清 rootView.backgroundColor，子视图背景未动",
+    LSClearLeafBackgrounds(rootView, rootView.bounds.size);
+    LSFileLog(@"apply 完成: 图片插 rootView(%@) 最底层 index=0，清 rootView.backgroundColor + 全屏不透明叶子背景",
               NSStringFromClass(rootView.class));
     LSLogViewTree(rootView, 0);
 }

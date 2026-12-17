@@ -1,6 +1,6 @@
 # LSHomeBackground
 
-LiveStore 首页背景图模块（dylib），注入宿主进程，在首页根视图最底层显示自定义背景图（只把根视图自身背景置为透明，不清任何子视图背景）。
+LiveStore 首页背景图模块（dylib），注入宿主进程，在首页根视图最底层显示自定义背景图（根视图自身背景置为透明，并只清全屏不透明的叶子背景层——即 SwiftUI 的纯色背景，不动有子视图的内容容器）。
 
 ## 安装
 
@@ -13,7 +13,7 @@ LiveStore 首页背景图模块（dylib），注入宿主进程，在首页根�
 - **应用内换图**：首页**三指长按**，先弹确认提示「是否更换背景图？」，点「更换」后弹出照片选择器，选中后保存到 `Documents/background.jpg` 并立即刷新背景。
 - **手动放图**：把图片放到 `Documents/background.jpg`（也支持 `background.jpeg` / `background.png`），重启 LiveStore 生效。
 - 无图时不显示背景。
-- 诊断日志写在 `Documents/LSHomeBackground.log`（每次 apply 的视图层级），背景不显示或 UI 异常时把这个文件发回定案。
+- 诊断日志写在 `Documents/LSHomeBackground.log`（每次 apply 深度 12 的视图层级，及清了哪层叶子背景），背景不显示或 UI 异常时把这个文件发回定案。
 
 ## 可选深色遮罩
 
