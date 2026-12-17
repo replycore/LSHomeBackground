@@ -186,20 +186,33 @@ static void LSApplyBackground(void);
 
 /// 补清背景：弹窗/picker/回前台触发 SwiftUI 重绘会恢复背景色盖图，
 /// 已有背景图时幂等补清一次（不重复插图，只清背景+图置底）；
-/// 图层若已被移除则重新 apply 插回。
+/// 图层若已被移除则重新 apply 插回。v11：回前台零延迟同步补清，
+/// 且确保图层存在、置底、尺寸/可见性正常（只清背景不够，图层
+/// 被重绘改过 frame/hidden/alpha 时清完仍露黑）。
 static void LSReclearBackgrounds(void) {
     if (!LSIsHostProcess() || !LSBackgroundImagePath()) return;
     UIView *rootView = LSKeyWindow().rootViewController.view;
     if (!rootView) return;
     UIImageView *imageView = [rootView viewWithTag:kLSBGImageTag];
-    if (!imageView) {
-        LSFileLog(@"补清: 背景图层不在，重新 apply");
+    if (!imageView || imageView.superview != rootView) {
+        LSFileLog(@"补清: 背景图层不在 rootView，重新 apply");
         LSApplyBackground();
         return;
     }
+    if (!imageView.image) {
+        imageView.image = [UIImage imageWithContentsOfFile:LSBackgroundImagePath()];
+        LSFileLog(@"补清: 背景图层图片为空，已重载");
+    }
+    imageView.frame = rootView.bounds;
+    imageView.hidden = NO;
+    imageView.alpha = 1.0;
     [rootView insertSubview:imageView atIndex:0];
     UIView *dimView = [rootView viewWithTag:kLSBGDimTag];
-    if (dimView) [rootView insertSubview:dimView aboveSubview:imageView];
+    if (dimView) {
+        dimView.frame = rootView.bounds;
+        dimView.hidden = NO;
+        [rootView insertSubview:dimView aboveSubview:imageView];
+    }
     LSClearBackgrounds(rootView, rootView);
 }
 
@@ -399,7 +412,9 @@ static void hooked_viewDidAppear(id self, SEL _cmd, BOOL animated) {
     orig_viewDidAppear(self, _cmd, animated);
     if (LSIsHostProcess() && self == LSKeyWindow().rootViewController) {
         LSInstallGesture();
-        // 返回首页/弹窗关闭后 SwiftUI 重绘可能恢复背景色，补清一次
+        // v11：返回首页/弹窗关闭后立即同步补清（零延迟，防先露黑/
+        // 原背景），0.35s 后再补一次防 SwiftUI 重绘恢复背景色
+        LSReclearBackgrounds();
         LSReclearBackgroundsDelayed();
     }
 }
@@ -425,13 +440,16 @@ static void LSHomeBackgroundInit(void) {
                     LSReclearBackgroundsAfter(0.3);
                     LSReclearBackgroundsAfter(0.8);
                 }];
-    // 划后台再回来 SwiftUI 重绘恢复背景色盖图，回前台补清
+    // 划后台再回来 SwiftUI 重绘恢复背景色盖图。v11：回前台立即
+    // 同步补清（零延迟，v10 只延迟 0.2s 补清，期间露黑约 1 秒），
+    // 0.2s 后再补一次防重绘在通知后才完成恢复背景色
     for (NSString *name in @[UIApplicationWillEnterForegroundNotification,
                              UIApplicationDidBecomeActiveNotification]) {
         [[NSNotificationCenter defaultCenter]
             addObserverForName:name object:nil
                          queue:NSOperationQueue.mainQueue
                     usingBlock:^(NSNotification *note) {
+                        LSReclearBackgrounds();
                         LSReclearBackgroundsAfter(0.2);
                     }];
     }
