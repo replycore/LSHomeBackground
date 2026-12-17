@@ -1,0 +1,24 @@
+name: Build dylib
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile LSHomeBackground.dylib
+        run: |
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          clang -target arm64-apple-ios17.5 -isysroot "$SDK" \
+            -dynamiclib -fobjc-arc -O2 \
+            -framework UIKit -framework Foundation -framework PhotosUI \
+            -install_name @rpath/LSHomeBackground.dylib \
+            -o LSHomeBackground.dylib LSHomeBackground.m
+          file LSHomeBackground.dylib
+          shasum -a 256 LSHomeBackground.dylib
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LSHomeBackground
+          path: LSHomeBackground.dylib
