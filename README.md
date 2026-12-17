@@ -1,6 +1,6 @@
 # LSHomeBackground
 
-LiveStore 首页背景图模块（dylib），注入宿主进程，在首页根视图最底层显示自定义背景图。
+LiveStore 首页背景图模块（dylib），注入宿主进程，在 window 层、首页根视图之下显示（全屏不透明容器背景会被置为透明让图透出）自定义背景图。
 
 ## 安装
 
@@ -10,9 +10,9 @@ LiveStore 首页背景图模块（dylib），注入宿主进程，在首页根�
 
 ## 换图
 
-- **应用内换图**：首页**三指长按**，弹出照片选择器，选中后保存到 `Documents/background.jpg` 并立即刷新背景。
+- **应用内换图**：首页**三指长按**，先弹确认提示「是否更换背景图？」，点「更换」后弹出照片选择器，选中后保存到 `Documents/background.jpg` 并立即刷新背景。
 - **手动放图**：把图片放到 `Documents/background.jpg`（也支持 `background.jpeg` / `background.png`），重启 LiveStore 生效。
-- 无图时不显示背景，首页保持原样。
+- 无图时不显示背景；已置透明的容器背景色重启 LiveStore 后恢复。
 
 ## 可选深色遮罩
 

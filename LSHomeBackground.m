@@ -1,6 +1,6 @@
 // LSHomeBackground — LiveStore 首页背景图模块
 // 宿主进程注入（开发者设置「向 LiveStore 自身加载模块」），客人进程不动作。
-// 图片：Documents/background.jpg（.png/.jpeg 亦可）；三指长按首页换图。
+// 图片：Documents/background.jpg（.png/.jpeg 亦可）；三指长按首页，先确认再换图。
 #import <UIKit/UIKit.h>
 #import <PhotosUI/PhotosUI.h>
 #import <objc/runtime.h>
@@ -35,17 +35,39 @@ static UIWindow *LSKeyWindow(void) {
     return UIApplication.sharedApplication.windows.firstObject;
 }
 
-/// 把背景图插到首页根视图最底层；无图则移除已有背景。幂等，可反复调用。
+/// 清掉全屏尺寸、纯色不透明的容器背景（SwiftUI hosting view 及其内容层
+/// 有不透明背景色全屏覆盖，不清会盖住 window 层的背景图）。
+/// 只清全屏覆盖的纯色背景，限递归深度，不动控件/卡片等非全屏视图。
+static void LSClearFullscreenBackgrounds(UIView *view, CGSize windowSize, NSInteger depth) {
+    if (!view || depth > 6) return;
+    if (view.tag != kLSBGImageTag && view.tag != kLSBGDimTag &&
+        view.bounds.size.width >= windowSize.width * 0.95 &&
+        view.bounds.size.height >= windowSize.height * 0.95) {
+        CGFloat alpha = 0;
+        if ([view.backgroundColor getRed:NULL green:NULL blue:NULL alpha:&alpha] && alpha > 0.99) {
+            view.backgroundColor = UIColor.clearColor;
+            view.opaque = NO;
+        }
+    }
+    for (UIView *subview in view.subviews) {
+        LSClearFullscreenBackgrounds(subview, windowSize, depth + 1);
+    }
+}
+
+/// 背景图插到 window 层、rootView 之下，并清全屏不透明容器背景让图透出；
+/// 无图则移除背景图层（已清的背景色不恢复，重启恢复）。幂等，可反复调用。
 static void LSApplyBackground(void) {
     if (!LSIsHostProcess()) return;
     UIWindow *window = LSKeyWindow();
     UIView *rootView = window.rootViewController.view;
-    if (!rootView) return;
-
     NSString *path = LSBackgroundImagePath();
+    NSLog(@"[LSHomeBackground] apply: path=%@ window=%@ root=%@",
+          path, window ? @"found" : @"nil", rootView ? @"found" : @"nil");
+    if (!window || !rootView) return;
+
     UIImage *image = path ? [UIImage imageWithContentsOfFile:path] : nil;
-    UIImageView *imageView = [rootView viewWithTag:kLSBGImageTag];
-    UIView *dimView = [rootView viewWithTag:kLSBGDimTag];
+    UIImageView *imageView = [window viewWithTag:kLSBGImageTag];
+    UIView *dimView = [window viewWithTag:kLSBGDimTag];
 
     if (!image) {
         [imageView removeFromSuperview];
@@ -55,32 +77,37 @@ static void LSApplyBackground(void) {
     }
 
     if (!imageView) {
-        imageView = [[UIImageView alloc] initWithFrame:rootView.bounds];
+        imageView = [[UIImageView alloc] initWithFrame:window.bounds];
         imageView.tag = kLSBGImageTag;
         imageView.contentMode = UIViewContentModeScaleAspectFill;
         imageView.clipsToBounds = YES;
         imageView.userInteractionEnabled = NO;
         imageView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-        [rootView insertSubview:imageView atIndex:0];
     }
     imageView.image = image;
-    imageView.frame = rootView.bounds;
-    [rootView sendSubviewToBack:imageView];
+    imageView.frame = window.bounds;
+    [window insertSubview:imageView belowSubview:rootView];
 
     // 可选深色遮罩：Documents/background.dim 文件存在时加 0.3 黑遮罩
     BOOL dim = [NSFileManager.defaultManager fileExistsAtPath:
                 [LSDocumentsDir() stringByAppendingPathComponent:@"background.dim"]];
-    if (dim && !dimView) {
-        dimView = [[UIView alloc] initWithFrame:rootView.bounds];
-        dimView.tag = kLSBGDimTag;
-        dimView.backgroundColor = [UIColor.blackColor colorWithAlphaComponent:0.3];
-        dimView.userInteractionEnabled = NO;
-        dimView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-        [rootView insertSubview:dimView aboveSubview:imageView];
-    } else if (!dim && dimView) {
+    if (dim) {
+        if (!dimView) {
+            dimView = [[UIView alloc] initWithFrame:window.bounds];
+            dimView.tag = kLSBGDimTag;
+            dimView.backgroundColor = [UIColor.blackColor colorWithAlphaComponent:0.3];
+            dimView.userInteractionEnabled = NO;
+            dimView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        }
+        dimView.frame = window.bounds;
+        [window insertSubview:dimView aboveSubview:imageView];
+    } else if (dimView) {
         [dimView removeFromSuperview];
     }
-    if (dimView) dimView.frame = rootView.bounds;
+
+    LSClearFullscreenBackgrounds(rootView, window.bounds.size, 0);
+    [window bringSubviewToFront:rootView];
+    NSLog(@"[LSHomeBackground] apply 完成: 背景已置于 rootView 之下");
 }
 
 #pragma mark - 三指长按换图
@@ -135,12 +162,24 @@ static void LSApplyBackground(void) {
     if (gesture.state != UIGestureRecognizerStateBegan) return;
     UIViewController *root = LSKeyWindow().rootViewController;
     if (!root || root.presentedViewController) return;
-    PHPickerConfiguration *config = [[PHPickerConfiguration alloc] init];
-    config.selectionLimit = 1;
-    config.filter = [PHPickerFilter imagesFilter];
-    PHPickerViewController *picker = [[PHPickerViewController alloc] initWithConfiguration:config];
-    picker.delegate = [LSBackgroundPickerDelegate shared];
-    [root presentViewController:picker animated:YES completion:nil];
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:@"是否更换背景图？"
+                         message:nil
+                  preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消"
+                                              style:UIAlertActionStyleCancel
+                                            handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"更换"
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *action) {
+        PHPickerConfiguration *config = [[PHPickerConfiguration alloc] init];
+        config.selectionLimit = 1;
+        config.filter = [PHPickerFilter imagesFilter];
+        PHPickerViewController *picker = [[PHPickerViewController alloc] initWithConfiguration:config];
+        picker.delegate = [LSBackgroundPickerDelegate shared];
+        [root presentViewController:picker animated:YES completion:nil];
+    }]];
+    [root presentViewController:alert animated:YES completion:nil];
 }
 @end
 
