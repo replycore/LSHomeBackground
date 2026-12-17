@@ -16,6 +16,32 @@ static NSString *LSDocumentsDir(void) {
     return NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
 }
 
+/// 文件日志 Documents/LSHomeBackground.log，追加写，srv 可发回定案。
+static void LSFileLog(NSString *format, ...) NS_FORMAT_FUNCTION(1,2);
+static void LSFileLog(NSString *format, ...) {
+    va_list args; va_start(args, format);
+    NSString *message = [[NSString alloc] initWithFormat:format arguments:args];
+    va_end(args);
+    NSLog(@"[LSHomeBackground] %@", message);
+    static NSDateFormatter *formatter;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        formatter = [NSDateFormatter new];
+        formatter.dateFormat = @"yyyy-MM-dd HH:mm:ss.SSS";
+    });
+    NSString *line = [NSString stringWithFormat:@"%@ %@\n",
+                      [formatter stringFromDate:[NSDate date]], message];
+    NSString *path = [LSDocumentsDir() stringByAppendingPathComponent:@"LSHomeBackground.log"];
+    NSFileHandle *handle = [NSFileHandle fileHandleForWritingAtPath:path];
+    if (!handle) {
+        [line writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        return;
+    }
+    [handle seekToEndOfFile];
+    [handle writeData:[line dataUsingEncoding:NSUTF8StringEncoding]];
+    [handle closeFile];
+}
+
 static NSString *LSBackgroundImagePath(void) {
     NSFileManager *fm = NSFileManager.defaultManager;
     for (NSString *name in @[@"background.jpg", @"background.jpeg", @"background.png"]) {
@@ -40,54 +66,35 @@ static CGFloat LSBackgroundAlpha(UIView *view) {
     return view.backgroundColor ? CGColorGetAlpha(view.backgroundColor.CGColor) : -1;
 }
 
-/// 诊断：打印 rootView 及直接子视图的类名/尺寸/背景 alpha，
-/// 用于判断哪一层全屏不透明背景盖住了背景图。
-static void LSLogViewHierarchy(UIView *rootView) {
-    NSLog(@"[LSHomeBackground] root=%@ size=%@ bgAlpha=%.2f subviews=%lu",
-          NSStringFromClass(rootView.class),
-          NSStringFromCGSize(rootView.bounds.size),
-          LSBackgroundAlpha(rootView),
-          (unsigned long)rootView.subviews.count);
-    for (UIView *subview in rootView.subviews) {
-        NSLog(@"[LSHomeBackground]   sub=%@ size=%@ bgAlpha=%.2f tag=%ld hidden=%d",
-              NSStringFromClass(subview.class),
-              NSStringFromCGSize(subview.bounds.size),
-              LSBackgroundAlpha(subview),
-              (long)subview.tag, subview.hidden);
-    }
+/// 诊断：rootView 子树深度 ≤4 每层类名/frame/背景 alpha/hidden/tag 写文件日志，
+/// 用于定位哪一层全屏不透明背景盖住背景图（v4 不清背景，靠日志定案）。
+static void LSLogViewTree(UIView *view, NSInteger depth) {
+    if (!view || depth > 4) return;
+    NSMutableString *indent = [NSMutableString string];
+    for (NSInteger i = 0; i < depth; i++) [indent appendString:@"  "];
+    LSFileLog(@"%@%@ frame=%@ bgAlpha=%.2f hidden=%d tag=%ld subviews=%lu",
+              indent, NSStringFromClass(view.class),
+              NSStringFromCGRect(view.frame), LSBackgroundAlpha(view),
+              view.hidden, (long)view.tag, (unsigned long)view.subviews.count);
+    for (UIView *subview in view.subviews) LSLogViewTree(subview, depth + 1);
 }
 
-/// 只清 rootView 自身及其直接子视图（深度 1）中全屏尺寸、纯色不透明的
-/// 背景，让 rootView 最底层的背景图透出。不递归深层：v2 深度 6 清背景
-/// 后真机只剩图片、UI 全被挡，疑似清掉了 SwiftUI 内容渲染层。
-static void LSClearShallowBackgrounds(UIView *rootView) {
-    NSMutableArray<UIView *> *candidates = [NSMutableArray arrayWithObject:rootView];
-    [candidates addObjectsFromArray:rootView.subviews];
-    for (UIView *view in candidates) {
-        if (view.tag == kLSBGImageTag || view.tag == kLSBGDimTag) continue;
-        if (view.bounds.size.width < rootView.bounds.size.width * 0.95 ||
-            view.bounds.size.height < rootView.bounds.size.height * 0.95) continue;
-        CGFloat alpha = 0;
-        if ([view.backgroundColor getRed:NULL green:NULL blue:NULL alpha:&alpha] && alpha > 0.99) {
-            view.backgroundColor = UIColor.clearColor;
-            view.opaque = NO;
-            NSLog(@"[LSHomeBackground] 已清全屏纯色背景: %@", NSStringFromClass(view.class));
-        }
-    }
-}
-
-/// 背景图插回 rootView 最底层（不进 window 层、不 bringSubviewToFront），
-/// 只清深度 1 的全屏不透明容器背景；无图则移除背景图层（已清的背景色
-/// 不恢复，重启恢复）。幂等，可反复调用。
+/// 背景图插 rootView 最底层，只把 rootView.backgroundColor 置 clear 这一处，
+/// 不清任何子视图背景（v2/v3 清背景疑似清掉 SwiftUI 内容层，真机只剩图片）。
+/// 若被 SwiftUI 不透明层盖住，靠文件日志定位下一版精准处理。
+/// 启动后只 apply 一次（见 LSApplyBackgroundOnce），选图后允许再 apply。
 static void LSApplyBackground(void) {
     if (!LSIsHostProcess()) return;
     UIWindow *window = LSKeyWindow();
     UIView *rootView = window.rootViewController.view;
     NSString *path = LSBackgroundImagePath();
-    NSLog(@"[LSHomeBackground] apply: path=%@ window=%@ root=%@",
-          path, window ? @"found" : @"nil", rootView ? @"found" : @"nil");
+    LSFileLog(@"apply: path=%@ window=%@ rootVC=%@ rootView=%@",
+              path,
+              window ? NSStringFromClass(window.class) : @"nil",
+              window.rootViewController ? NSStringFromClass(window.rootViewController.class) : @"nil",
+              rootView ? NSStringFromClass(rootView.class) : @"nil");
     if (!window || !rootView) return;
-    LSLogViewHierarchy(rootView);
+    LSLogViewTree(rootView, 0);
 
     UIImage *image = path ? [UIImage imageWithContentsOfFile:path] : nil;
     UIImageView *imageView = [rootView viewWithTag:kLSBGImageTag];
@@ -102,7 +109,7 @@ static void LSApplyBackground(void) {
     if (!image) {
         [imageView removeFromSuperview];
         [dimView removeFromSuperview];
-        if (!path) NSLog(@"[LSHomeBackground] 未找到 Documents/background.jpg，不显示背景");
+        if (!path) LSFileLog(@"未找到 Documents/background.jpg，不显示背景");
         return;
     }
 
@@ -135,8 +142,10 @@ static void LSApplyBackground(void) {
         [dimView removeFromSuperview];
     }
 
-    LSClearShallowBackgrounds(rootView);
-    NSLog(@"[LSHomeBackground] apply 完成: 背景已置于 rootView 最底层");
+    rootView.backgroundColor = UIColor.clearColor;
+    LSFileLog(@"apply 完成: 图片插 rootView(%@) 最底层 index=0，仅清 rootView.backgroundColor，子视图背景未动",
+              NSStringFromClass(rootView.class));
+    LSLogViewTree(rootView, 0);
 }
 
 #pragma mark - 三指长按换图
@@ -157,7 +166,7 @@ static void LSApplyBackground(void) {
     if (!result) return;
     [result.itemProvider loadObjectOfClass:UIImage.class completionHandler:^(id<NSItemProviderReading> object, NSError *error) {
         if (![object isKindOfClass:UIImage.class]) {
-            NSLog(@"[LSHomeBackground] 读取所选图片失败: %@", error);
+            LSFileLog(@"读取所选图片失败: %@", error);
             return;
         }
         NSData *jpeg = UIImageJPEGRepresentation((UIImage *)object, 0.9);
@@ -169,7 +178,7 @@ static void LSApplyBackground(void) {
         }
         NSError *writeError = nil;
         if (![jpeg writeToFile:path options:NSDataWritingAtomic error:&writeError]) {
-            NSLog(@"[LSHomeBackground] 保存背景图失败: %@", writeError);
+            LSFileLog(@"保存背景图失败: %@", writeError);
             return;
         }
         dispatch_async(dispatch_get_main_queue(), ^{ LSApplyBackground(); });
@@ -230,11 +239,17 @@ static void LSInstallGesture(void) {
 
 #pragma mark - Hook
 
+/// 启动后只 apply 一次，去掉 viewDidAppear/窗口通知反复 apply 的层级竞态；
+/// 选图保存后直接调 LSApplyBackground 再 apply 一次。
+static void LSApplyBackgroundOnce(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ LSApplyBackground(); });
+}
+
 static void (*orig_viewDidAppear)(id, SEL, BOOL);
 static void hooked_viewDidAppear(id self, SEL _cmd, BOOL animated) {
     orig_viewDidAppear(self, _cmd, animated);
     if (LSIsHostProcess() && self == LSKeyWindow().rootViewController) {
-        LSApplyBackground();
         LSInstallGesture();
     }
 }
@@ -250,14 +265,13 @@ static void LSHomeBackgroundInit(void) {
         addObserverForName:UIWindowDidBecomeKeyNotification object:nil
                      queue:NSOperationQueue.mainQueue
                 usingBlock:^(NSNotification *note) {
-                    LSApplyBackground();
                     LSInstallGesture();
                 }];
-    // 宿主启动早期窗口未就绪，延迟补一次
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
+    // 等 SwiftUI 首页挂载稳定后只 apply 一次
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
-                       LSApplyBackground();
+                       LSApplyBackgroundOnce();
                        LSInstallGesture();
                    });
-    NSLog(@"[LSHomeBackground] 已加载（宿主进程）");
+    LSFileLog(@"已加载（宿主进程），0.8s 后 apply 一次");
 }
